@@ -21,11 +21,25 @@ jobs:
           python3 - << 'EOF'
           from pathlib import Path
 
+          # 1. minSdk 29 -> 28 (fixes APK install & native ELF TLS on Android 9)
           p = Path("android/app/build.gradle.kts")
           s = p.read_text()
           assert "minSdk = 29" in s
           p.write_text(s.replace("minSdk = 29", "minSdk = 28", 1))
 
+          # 2. AndroidManifest.xml: add storage permissions for Android 9 (API <= 28)
+          p = Path("android/app/src/main/AndroidManifest.xml")
+          s = p.read_text()
+          old = '    <uses-permission android:name="android.permission.INTERNET" />'
+          new = (
+              '    <uses-permission android:name="android.permission.INTERNET" />\n'
+              '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="28" />\n'
+              '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />'
+          )
+          assert old in s
+          p.write_text(s.replace(old, new, 1))
+
+          # 3. PhoneState.kt: PowerManager.currentThermalStatus (API 29)
           p = Path("android/app/src/main/java/com/fpvdroid/app/PhoneState.kt")
           s = p.read_text()
           old = "            thermal = ctx.getSystemService(PowerManager::class.java)?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE,"
@@ -33,6 +47,7 @@ jobs:
           assert old in s
           p.write_text(s.replace(old, new, 1))
 
+          # 4. DvrFormat.kt: MediaCodecInfo.isHardwareAccelerated & isAlias (API 29)
           p = Path("android/app/src/main/java/com/fpvdroid/app/DvrFormat.kt")
           s = p.read_text()
           old = "            it.isEncoder && it.isHardwareAccelerated && !it.isAlias"
@@ -40,6 +55,42 @@ jobs:
           assert old in s
           p.write_text(s.replace(old, new, 1))
 
+          # 5. Widgets.kt: Canvas.drawDoubleRoundRect (API 29)
+          p = Path("android/app/src/main/java/com/fpvdroid/app/Widgets.kt")
+          s = p.read_text()
+          old = "        c.drawDoubleRoundRect(panel, radius, radius, hole, holeRadius, holeRadius, fillPaint)"
+          new = (
+              "        if (android.os.Build.VERSION.SDK_INT >= 29) {\n"
+              "            c.drawDoubleRoundRect(panel, radius, radius, hole, holeRadius, holeRadius, fillPaint)\n"
+              "        } else {\n"
+              "            val path = Path().apply {\n"
+              "                fillType = Path.FillType.EVEN_ODD\n"
+              "                addRoundRect(panel, radius, radius, Path.Direction.CW)\n"
+              "                if (!hole.isEmpty) addRoundRect(hole, holeRadius, holeRadius, Path.Direction.CW)\n"
+              "            }\n"
+              "            c.drawPath(path, fillPaint)\n"
+              "        }"
+          )
+          assert old in s
+          p.write_text(s.replace(old, new, 1))
+
+          # 6. UsbLink.kt: PendingIntent.FLAG_MUTABLE (API 31)
+          p = Path("android/app/src/main/java/com/fpvdroid/app/UsbLink.kt")
+          s = p.read_text()
+          old = "                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT"
+          new = "                (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0) or PendingIntent.FLAG_UPDATE_CURRENT"
+          assert old in s
+          p.write_text(s.replace(old, new, 1))
+
+          # 7. DvrFolder.kt: MediaColumns.DURATION -> MediaStore.Video.VideoColumns.DURATION (API 1+)
+          p = Path("android/app/src/main/java/com/fpvdroid/app/DvrFolder.kt")
+          s = p.read_text()
+          old = "        val columns = arrayOf(MediaColumns._ID, MediaColumns.SIZE, MediaColumns.DURATION, MediaColumns.DATE_ADDED,"
+          new = "        val columns = arrayOf(MediaColumns._ID, MediaColumns.SIZE, MediaStore.Video.VideoColumns.DURATION, MediaColumns.DATE_ADDED,"
+          assert old in s
+          p.write_text(s.replace(old, new, 1))
+
+          # 8. DevFolder.kt: MediaStore.Downloads.EXTERNAL_CONTENT_URI (API 29)
           p = Path("android/app/src/main/java/com/fpvdroid/app/DevFolder.kt")
           s = p.read_text()
           s = s.replace("import android.os.Environment\n", "import android.os.Build\nimport android.os.Environment\n", 1)
@@ -48,6 +99,7 @@ jobs:
           assert old in s
           p.write_text(s.replace(old, new, 1))
 
+          # 9. SharedFolder.kt: RELATIVE_PATH / IS_PENDING (API 29) + SecurityException guard on Android 9
           p = Path("android/app/src/main/java/com/fpvdroid/app/SharedFolder.kt")
           s = p.read_text()
           s = s.replace("import android.net.Uri\n", "import android.net.Uri\nimport android.os.Build\nimport android.os.Environment\n", 1)
@@ -82,11 +134,25 @@ jobs:
           s = s.replace(old_pub, new_pub, 1)
 
           old_query = '    fun query(context: Context, columns: Array<String>, each: (Cursor) -> Unit) {\n        context.contentResolver.query(collection, columns, "${MediaColumns.RELATIVE_PATH} = ?", arrayOf("$path/"), null)\n            ?.use { c -> while (c.moveToNext()) each(c) }\n    }'
-          new_query = '    fun query(context: Context, columns: Array<String>, each: (Cursor) -> Unit) {\n        val (sel, args) = if (Build.VERSION.SDK_INT >= 29) {\n            "${MediaColumns.RELATIVE_PATH} = ?" to arrayOf("$path/")\n        } else {\n            val prefix = File(Environment.getExternalStorageDirectory(), path).absolutePath + "/%"\n            @Suppress("DEPRECATION")\n            "${MediaColumns.DATA} LIKE ?" to arrayOf(prefix)\n        }\n        context.contentResolver.query(collection, columns, sel, args, null)\n            ?.use { c -> while (c.moveToNext()) each(c) }\n    }'
+          new_query = (
+              '    fun query(context: Context, columns: Array<String>, each: (Cursor) -> Unit) {\n'
+              '        val (sel, args) = if (Build.VERSION.SDK_INT >= 29) {\n'
+              '            "${MediaColumns.RELATIVE_PATH} = ?" to arrayOf("$path/")\n'
+              '        } else {\n'
+              '            val prefix = File(Environment.getExternalStorageDirectory(), path).absolutePath + "/%"\n'
+              '            @Suppress("DEPRECATION")\n'
+              '            "${MediaColumns.DATA} LIKE ?" to arrayOf(prefix)\n'
+              '        }\n'
+              '        try {\n'
+              '            context.contentResolver.query(collection, columns, sel, args, null)\n'
+              '                ?.use { c -> while (c.moveToNext()) each(c) }\n'
+              '        } catch (_: SecurityException) {}\n'
+              '    }'
+          )
           assert old_query in s
           s = s.replace(old_query, new_query, 1)
           p.write_text(s)
-          print("Patched for API 28 successfully!")
+          print("All 9 API 28 patches applied successfully!")
           EOF
 
       - uses: cachix/install-nix-action@v31
