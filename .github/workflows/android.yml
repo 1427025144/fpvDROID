@@ -1,127 +1,97 @@
-# On every push to main: build the release APK, signed with the project's key (the FPVDROID_KEYSTORE and
-# FPVDROID_KEYSTORE_PASSWORD secrets, docs/development.md: Releases) and checked against that key's certificate, and
-# publish it as the rolling "main" pre-release (tag main-latest, replaced each time).
-# When versionName in android/app/build.gradle.kts names a version that has no release yet, also open a draft release
-# for it (vX.Y.Z at this commit) with the APK and the changes since the last version. Publishing it is left to a person:
-# the tag is made then.
-name: android
+name: android-ax12
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: write
-
-# a newer push cancels the run before it; the newer run then drafts any version the cancelled one would have
-concurrency:
-  group: main-apk
-  cancel-in-progress: true
-
 jobs:
   apk:
     runs-on: ubuntu-latest
-    env:
-      APK_DIR: android/app/build/outputs/apk/release
-      # the release key's certificate (docs/development.md: Releases)
-      RELEASE_CERT_SHA256: 0a10cad4783778bbb6e56f4b90f468e5b5185e8032d6a8f11251208969146827
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0  # the version tags and the history since the last one, for the release notes
 
-      # devourer only: its own submodules are vendor driver trees the build does not use
       - name: Submodules
         run: |
           git submodule update --init third_party/libusb third_party/wifi-sdr
           git -C third_party/wifi-sdr submodule update --init external/devourer
 
+      - name: Patch for AX12 Android 9 (API 28)
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+
+          p = Path("android/app/build.gradle.kts")
+          s = p.read_text()
+          assert "minSdk = 29" in s
+          p.write_text(s.replace("minSdk = 29", "minSdk = 28", 1))
+
+          p = Path("android/app/src/main/java/com/fpvdroid/app/PhoneState.kt")
+          s = p.read_text()
+          old = "            thermal = ctx.getSystemService(PowerManager::class.java)?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE,"
+          new = "            thermal = if (Build.VERSION.SDK_INT >= 29) ctx.getSystemService(PowerManager::class.java)?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE else 0,"
+          assert old in s
+          p.write_text(s.replace(old, new, 1))
+
+          p = Path("android/app/src/main/java/com/fpvdroid/app/DevFolder.kt")
+          s = p.read_text()
+          s = s.replace("import android.os.Environment\n", "import android.os.Build\nimport android.os.Environment\n", 1)
+          old = "        internal val SHARED = SharedFolder(PATH, MediaStore.Downloads.EXTERNAL_CONTENT_URI,"
+          new = '        internal val SHARED = SharedFolder(PATH,\n            if (Build.VERSION.SDK_INT >= 29) MediaStore.Downloads.EXTERNAL_CONTENT_URI else MediaStore.Files.getContentUri("external"),'
+          assert old in s
+          p.write_text(s.replace(old, new, 1))
+
+          p = Path("android/app/src/main/java/com/fpvdroid/app/SharedFolder.kt")
+          s = p.read_text()
+          s = s.replace("import android.net.Uri\n", "import android.net.Uri\nimport android.os.Build\nimport android.os.Environment\n", 1)
+          old_create = (
+              "        val values = ContentValues().apply {\n"
+              "            put(MediaColumns.DISPLAY_NAME, name)\n"
+              "            put(MediaColumns.MIME_TYPE, mime)\n"
+              "            put(MediaColumns.RELATIVE_PATH, path)\n"
+              "            put(MediaColumns.IS_PENDING, 1)\n"
+              "        }"
+          )
+          new_create = (
+              "        val values = ContentValues().apply {\n"
+              "            put(MediaColumns.DISPLAY_NAME, name)\n"
+              "            put(MediaColumns.MIME_TYPE, mime)\n"
+              "            if (Build.VERSION.SDK_INT >= 29) {\n"
+              "                put(MediaColumns.RELATIVE_PATH, path)\n"
+              "                put(MediaColumns.IS_PENDING, 1)\n"
+              "            } else {\n"
+              "                val dir = File(Environment.getExternalStorageDirectory(), path).apply { mkdirs() }\n"
+              '                @Suppress("DEPRECATION")\n'
+              "                put(MediaColumns.DATA, File(dir, name).absolutePath)\n"
+              "            }\n"
+              "        }"
+          )
+          assert old_create in s
+          s = s.replace(old_create, new_create, 1)
+
+          old_pub = '        fun publish() {\n            val values = ContentValues().apply { put(MediaColumns.IS_PENDING, 0) }\n            check(context.contentResolver.update(uri, values, null, null) == 1) { context.getString(cannotPublish) }\n        }'
+          new_pub = '        fun publish() {\n            if (Build.VERSION.SDK_INT >= 29) {\n                val values = ContentValues().apply { put(MediaColumns.IS_PENDING, 0) }\n                check(context.contentResolver.update(uri, values, null, null) == 1) { context.getString(cannotPublish) }\n            }\n        }'
+          assert old_pub in s
+          s = s.replace(old_pub, new_pub, 1)
+
+          old_query = '    fun query(context: Context, columns: Array<String>, each: (Cursor) -> Unit) {\n        context.contentResolver.query(collection, columns, "${MediaColumns.RELATIVE_PATH} = ?", arrayOf("$path/"), null)\n            ?.use { c -> while (c.moveToNext()) each(c) }\n    }'
+          new_query = '    fun query(context: Context, columns: Array<String>, each: (Cursor) -> Unit) {\n        val (sel, args) = if (Build.VERSION.SDK_INT >= 29) {\n            "${MediaColumns.RELATIVE_PATH} = ?" to arrayOf("$path/")\n        } else {\n            val prefix = File(Environment.getExternalStorageDirectory(), path).absolutePath + "/%"\n            @Suppress("DEPRECATION")\n            "${MediaColumns.DATA} LIKE ?" to arrayOf(prefix)\n        }\n        context.contentResolver.query(collection, columns, sel, args, null)\n            ?.use { c -> while (c.moveToNext()) each(c) }\n    }'
+          assert old_query in s
+          s = s.replace(old_query, new_query, 1)
+          p.write_text(s)
+          print("Patched for API 28 successfully!")
+          EOF
+
       - uses: cachix/install-nix-action@v31
-      # the Nix store between runs: the mipsel cross binutils are not in cache.nixos.org (built from source)
       - uses: DeterminateSystems/magic-nix-cache-action@v15
         with:
           use-flakehub: false
 
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ hashFiles('android/**/*.kts', 'android/gradle.properties') }}
-          restore-keys: gradle-
-
-      - name: Release key
-        env:
-          KEYSTORE: ${{ secrets.FPVDROID_KEYSTORE }}
-        run: |
-          if [ -z "$KEYSTORE" ]; then
-            echo "::error::The FPVDROID_KEYSTORE secret is not set (docs/development.md: Releases)"
-            exit 1
-          fi
-          # base64, with any line breaks or blanks it was pasted with left out
-          tr -d '[:space:]' <<< "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.p12"
-          echo "FPVDROID_KEYSTORE=$RUNNER_TEMP/release.p12" >> "$GITHUB_ENV"
-
-      # the toolchain (Android SDK/NDK, JDK, Gradle, CMake, mipsel binutils) comes from shell.nix
-      - name: Build
-        env:
-          FPVDROID_KEYSTORE_PASSWORD: ${{ secrets.FPVDROID_KEYSTORE_PASSWORD }}
+      - name: Build AX12 APK
         run: nix-shell --run "scripts/build-android.sh release"
 
-      # an APK signed with any other key would install over none of the ones before it: nothing goes out unless it
-      # carries the release key's certificate
-      - name: Check the signing key
-        run: |
-          certs=$(nix-shell --run '"$ANDROID_HOME"/build-tools/35.0.1/apksigner verify --print-certs "$APK_DIR/app-release.apk"')
-          echo "$certs"
-          if ! grep -qx "Signer #1 certificate SHA-256 digest: $RELEASE_CERT_SHA256" <<< "$certs"; then
-            echo "::error::The APK is not signed with the release key (certificate SHA-256 $RELEASE_CERT_SHA256)"
-            exit 1
-          fi
-
-      - name: Publish the main build
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cp "$APK_DIR/app-release.apk" fpvdroid-main.apk
-          short=$(git rev-parse --short HEAD)
-          {
-            echo "APK built from \`main\` at ${short}:"
-            echo
-            git log -1 --format='%s'
-            echo
-            echo "Rolling build, replaced on every push to main. It is signed with the same key as the releases," \
-              "so either installs over the other. Install: \`adb install -r fpvdroid-main.apk\`."
-          } > notes.md
-          gh release delete main-latest --yes --cleanup-tag || true
-          gh release create main-latest fpvdroid-main.apk --prerelease --target "$GITHUB_SHA" \
-            --title "main (${short})" --notes-file notes.md
-
-      - name: Draft a release for a new version
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # the version the APK was built with (versionName, X.Y.Z: build.gradle.kts checks that)
-          ver=$(jq -er '.elements[0].versionName' "$APK_DIR/output-metadata.json")
-          tag=v$ver
-          # finds a draft too, which has no tag until it is published
-          if gh release view "$tag" > /dev/null 2>&1; then
-            echo "$tag has a release already"
-            exit 0
-          fi
-          prev=$(git tag -l 'v[0-9]*' --sort=-v:refname | sed -n 1p)
-          {
-            if [ -n "$prev" ]; then
-              echo "### Changes since $prev"
-              echo
-              git log --first-parent --format='- %s' "$prev..HEAD"
-            else
-              echo "The first release."
-            fi
-            echo
-            echo "Install: download \`fpvdroid.apk\` and open it on the phone."
-          } > notes.md
-          cp "$APK_DIR/app-release.apk" fpvdroid.apk
-          gh release create "$tag" fpvdroid.apk --draft --target "$GITHUB_SHA" --title "fpvDROID $ver" \
-            --notes-file notes.md
+      - name: Upload AX12 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: fpvdroid-ax12-api28
+          path: android/app/build/outputs/apk/release/app-release.apk
